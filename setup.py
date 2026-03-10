@@ -49,6 +49,17 @@ else:
         IS_ROCM = False
     elif BUILD_TARGET == "rocm":
         IS_ROCM = True
+    else:
+        IS_ROCM = False
+
+# Detect XPU (Intel GPU) - skip CUDA/ROCm builds, use pure-Python SDPA backend
+IS_XPU = (BUILD_TARGET == "xpu") or (
+    BUILD_TARGET == "auto"
+    and not IS_ROCM
+    and not torch.cuda.is_available()
+    and hasattr(torch, "xpu")
+    and torch.xpu.is_available()
+)
 
 PACKAGE_NAME = "flash_attn"
 
@@ -65,6 +76,10 @@ FORCE_CXX11_ABI = os.getenv("FLASH_ATTENTION_FORCE_CXX11_ABI", "FALSE") == "TRUE
 USE_TRITON_ROCM = os.getenv("FLASH_ATTENTION_TRITON_AMD_ENABLE", "FALSE") == "TRUE"
 SKIP_CK_BUILD = os.getenv("FLASH_ATTENTION_SKIP_CK_BUILD", "TRUE") == "TRUE" if USE_TRITON_ROCM else False
 NVCC_THREADS = os.getenv("NVCC_THREADS") or "4"
+
+# XPU must override SKIP_CUDA_BUILD after the env var is read
+if IS_XPU:
+    SKIP_CUDA_BUILD = True
 
 @functools.lru_cache(maxsize=None)
 def cuda_archs() -> str:
@@ -210,12 +225,15 @@ ext_modules = []
 
 # We want this even if SKIP_CUDA_BUILD because when we run python setup.py sdist we want the .hpp
 # files included in the source distribution, in case the user compiles from source.
-if os.path.isdir(".git"):
+# On XPU, no native C++ extensions are needed - skip submodule checkout.
+if os.path.isdir(".git") and not IS_XPU:
     if not SKIP_CK_BUILD:
         subprocess.run(["git", "submodule", "update", "--init", "csrc/composable_kernel"], check=True)
         subprocess.run(["git", "submodule", "update", "--init", "csrc/cutlass"], check=True)
 else:
-    if IS_ROCM:
+    if IS_XPU:
+        pass  # No native C++ extensions needed for XPU
+    elif IS_ROCM:
         if not SKIP_CK_BUILD:
             assert (
                 os.path.exists("csrc/composable_kernel/example/ck_tile/01_fmha/generate.py")

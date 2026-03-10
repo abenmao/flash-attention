@@ -7,6 +7,7 @@ from einops import rearrange
 
 from flash_attn.bert_padding import index_first_axis, pad_input, unpad_input
 from flash_attn.flash_blocksparse_attn_interface import (
+    IS_XPU,
     convert_blockmask,
     flash_blocksparse_attn_func,
 )
@@ -41,8 +42,9 @@ class FlashBlocksparseAttention(nn.Module):
         max_seq_length = ((max_seq_length + 256 - 1) // 256) * 256
         layout = self.sparsity_config.make_layout(max_seq_length)
         self.register_buffer("layout", layout)
-        blockmask_converted = convert_blockmask(self.layout, causal=False)
-        self.register_buffer("blockmask_converted", blockmask_converted)
+        if not IS_XPU:
+            blockmask_converted = convert_blockmask(self.layout, causal=False)
+            self.register_buffer("blockmask_converted", blockmask_converted)
         # logger.info(f'Attention class {self.__class__}: saving={self.layout.float().mean()}')
 
     def forward(
@@ -68,7 +70,7 @@ class FlashBlocksparseAttention(nn.Module):
         assert not need_weights
         assert attn_mask is None
         assert qkv.dtype == torch.float16
-        assert qkv.is_cuda
+        assert qkv.is_cuda or qkv.device.type == 'xpu'
 
         if cu_seqlens is None:
             batch_size = qkv.shape[0]
@@ -126,7 +128,7 @@ class FlashBlocksparseAttention(nn.Module):
                 seqlen_rounded // 256 <= self.layout.shape[1]
             )
             blockmask = self.layout[: seqlen_rounded // 16, : seqlen_rounded // 256]
-            if convert_mask:
+            if convert_mask or IS_XPU:
                 output = flash_blocksparse_attn_func(
                     qkv,
                     cu_seqlens,

@@ -1,7 +1,13 @@
 # Adapted from https://github.com/mlcommons/training_results_v1.1/blob/main/NVIDIA/benchmarks/bert/implementations/pytorch/fmha.py
-import flash_attn_cuda
 import torch
 import torch.nn as nn
+
+IS_XPU = hasattr(torch, 'xpu') and torch.xpu.is_available()
+
+if IS_XPU:
+    from flash_attn.flash_attn_xpu import blocksparse_fwd, blocksparse_bwd
+else:
+    import flash_attn_cuda
 
 
 def convert_blockmask(blockmask, causal):
@@ -42,12 +48,15 @@ def convert_blockmask(blockmask, causal):
 def _flash_blocksparse_attn_forward(
     qkv, cu_seqlens, blockmask, dropout_p, max_s, softmax_scale, causal, return_softmax
 ):
-    context, softmax_lse, *rest = flash_attn_cuda.fwd_block(
-        qkv, cu_seqlens, blockmask, dropout_p, max_s, softmax_scale, causal, return_softmax, None
-    )
-    # if context.isnan().any() or softmax_lse.isnan().any():
-    #     breakpoint()
-    S_dmask = rest[0] if return_softmax else None
+    if IS_XPU:
+        context, softmax_lse, S_dmask = blocksparse_fwd(
+            qkv, cu_seqlens, blockmask, dropout_p, max_s, softmax_scale, causal, return_softmax, None
+        )
+    else:
+        context, softmax_lse, *rest = flash_attn_cuda.fwd_block(
+            qkv, cu_seqlens, blockmask, dropout_p, max_s, softmax_scale, causal, return_softmax, None
+        )
+        S_dmask = rest[0] if return_softmax else None
     return context, softmax_lse, S_dmask
 
 
@@ -64,22 +73,26 @@ def _flash_blocksparse_attn_backward(
     softmax_scale,
     causal,
 ):
-    dqkv, dp, softmax_d = flash_attn_cuda.bwd_block(
-        dout,
-        qkv,
-        out,
-        S_dmask,
-        softmax_lse,
-        cu_seqlens,
-        blockmask,
-        dropout_p,
-        softmax_scale,
-        max_s,
-        causal,
-        None,
-    )
-    # if dqkv.isnan().any() or softmax_d.isnan().any():
-    #     breakpoint()
+    if IS_XPU:
+        dqkv = blocksparse_bwd(
+            dout, qkv, out, S_dmask, softmax_lse, cu_seqlens,
+            blockmask, dropout_p, softmax_scale, max_s, causal, None
+        )
+    else:
+        dqkv, dp, softmax_d = flash_attn_cuda.bwd_block(
+            dout,
+            qkv,
+            out,
+            S_dmask,
+            softmax_lse,
+            cu_seqlens,
+            blockmask,
+            dropout_p,
+            softmax_scale,
+            max_s,
+            causal,
+            None,
+        )
     return dqkv
 
 
@@ -87,7 +100,10 @@ class FlashBlocksparseAttnFun(torch.autograd.Function):
     @staticmethod
     def forward(ctx, qkv, cu_seqlens, blockmask, dropout_p, max_s, softmax_scale, causal):
         # Save rng_state because the backward pass will regenerate the dropout mask
-        rng_state = torch.cuda.get_rng_state() if dropout_p > 0 else None
+        if dropout_p > 0:
+            rng_state = torch.xpu.get_rng_state() if IS_XPU else torch.cuda.get_rng_state()
+        else:
+            rng_state = None
         if softmax_scale is None:
             softmax_scale = qkv.shape[-1] ** (-0.5)
         context, softmax_lse, S_dmask = _flash_blocksparse_attn_forward(
@@ -111,8 +127,12 @@ class FlashBlocksparseAttnFun(torch.autograd.Function):
     def backward(ctx, dout):
         qkv, context, S_dmask, softmax_lse, cu_seqlens, blockmask, rng_state = ctx.saved_tensors
         if rng_state is not None:
-            cur_rng_state = torch.cuda.get_rng_state()
-            torch.cuda.set_rng_state(rng_state)
+            if IS_XPU:
+                cur_rng_state = torch.xpu.get_rng_state()
+                torch.xpu.set_rng_state(rng_state)
+            else:
+                cur_rng_state = torch.cuda.get_rng_state()
+                torch.cuda.set_rng_state(rng_state)
         # S_dmask is None, temporarily use another tensor just to get it running
         dqkv = _flash_blocksparse_attn_backward(
             dout,
@@ -128,7 +148,10 @@ class FlashBlocksparseAttnFun(torch.autograd.Function):
             ctx.causal,
         )
         if rng_state is not None:
-            torch.cuda.set_rng_state(cur_rng_state)
+            if IS_XPU:
+                torch.xpu.set_rng_state(cur_rng_state)
+            else:
+                torch.cuda.set_rng_state(cur_rng_state)
         return dqkv, None, None, None, None, None, None, None
 
 
@@ -138,7 +161,10 @@ class FlashBlocksparseAttnFunWithS(torch.autograd.Function):
     @staticmethod
     def forward(ctx, qkv, cu_seqlens, blockmask, dropout_p, max_s, softmax_scale, causal):
         # Save rng_state because the backward pass is gonna regenerate the dropout mask
-        rng_state = torch.cuda.get_rng_state() if dropout_p > 0 else None
+        if dropout_p > 0:
+            rng_state = torch.xpu.get_rng_state() if IS_XPU else torch.cuda.get_rng_state()
+        else:
+            rng_state = None
         if softmax_scale is None:
             softmax_scale = qkv.shape[-1] ** (-0.5)
         context, softmax_lse, S_dmask = _flash_blocksparse_attn_forward(
@@ -162,8 +188,12 @@ class FlashBlocksparseAttnFunWithS(torch.autograd.Function):
     def backward(ctx, dout, _dS_dmask_ignored, _dsoftmax_sum_ignored):
         qkv, context, S_dmask, softmax_lse, cu_seqlens, blockmask, rng_state = ctx.saved_tensors
         if rng_state is not None:
-            cur_rng_state = torch.cuda.get_rng_state()
-            torch.cuda.set_rng_state(rng_state)
+            if IS_XPU:
+                cur_rng_state = torch.xpu.get_rng_state()
+                torch.xpu.set_rng_state(rng_state)
+            else:
+                cur_rng_state = torch.cuda.get_rng_state()
+                torch.cuda.set_rng_state(rng_state)
         dqkv = _flash_blocksparse_attn_backward(
             dout,
             qkv,
@@ -178,7 +208,10 @@ class FlashBlocksparseAttnFunWithS(torch.autograd.Function):
             ctx.causal,
         )
         if rng_state is not None:
-            torch.cuda.set_rng_state(cur_rng_state)
+            if IS_XPU:
+                torch.xpu.set_rng_state(cur_rng_state)
+            else:
+                torch.cuda.set_rng_state(cur_rng_state)
         return dqkv, None, None, None, None, None, None
 
 
@@ -195,6 +228,9 @@ def flash_blocksparse_attn_func(
 ):
     """dropout_p should be set to 0.0 during evaluation"""
     func = FlashBlocksparseAttnFun if not return_attn_probs else FlashBlocksparseAttnFunWithS
-    if convert_mask:
+    if IS_XPU:
+        # XPU uses original 0-1 blockmask directly, no conversion needed
+        pass
+    elif convert_mask:
         blockmask = convert_blockmask(blockmask, causal=causal)
     return func.apply(qkv, cu_seqlens, blockmask, dropout_p, max_s, softmax_scale, causal)
